@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# ig_combined_v6.py — ONE local-only Instagram tool (Termux), merging:
+# ig_combined_v7.py — ONE local-only Instagram tool (Termux), merging:
 # Copyright (c) 2026 xxmagdyxx1. All rights reserved.
 #   A) Hide / show followers & following lists (ig_hide_lists_v4)
 #   B) Read-only report: who does not follow you back (ig_not_following_back_v1)
@@ -20,6 +20,11 @@
 # callsite "account_privacy" — from the public MIT implementation by
 # DudeGeorgesTG (verified live on the owner's account 2026-11-12).
 #
+# v7 (2026-12-02): retry + back in the login flow (owner request) — a wrong
+#   code no longer kills the run: up to 3 code tries on the SAME login
+#   (capped so Instagram never blocks attempts), b = back to change the
+#   username or password, q = quit; a failed login offers Back instead of
+#   closing the tool.
 # v6 (2026-12-02): two-factor login fixes after a live rejection review —
 #   the code is normalized (spaces and Arabic-Indic digits removed),
 #   typed visibly (blind typing of 8-digit backup codes caused typos),
@@ -42,8 +47,8 @@
 #   output is not a terminal or NO_COLOR is set). Logic unchanged from v1.
 #
 # Usage:
-#   python3 ig_combined_v6.py             -> menus on screen
-#   python3 ig_combined_v6.py --self-test -> offline checks, no network
+#   python3 ig_combined_v7.py             -> menus on screen
+#   python3 ig_combined_v7.py --self-test -> offline checks, no network
 #   igtools                               -> after running ig_install.sh once
 from __future__ import annotations
 
@@ -78,6 +83,7 @@ LOGIN_AJAX_URL = "https://www.instagram.com/api/v1/web/accounts/login/ajax/"
 TWO_FACTOR_URL = LOGIN_AJAX_URL + "two_factor/"
 TIMEOUT = 30
 SESSION_TTL_S = 3600  # the session dies 1 hour after login — hard limit
+MAX_CODE_ATTEMPTS = 3  # code tries per login — capped so Instagram never blocks attempts
 PAGE_SIZE = 100
 MAX_PAGES = 400
 PAGE_PAUSE_S = 1.2
@@ -118,6 +124,10 @@ def menu_item(num: str, text: str) -> None:
 
 class ToolError(Exception):
     pass
+
+
+class _Back(Exception):
+    """Internal signal: the user chose Back at a login step."""
 
 
 class ValidationError(ToolError):
@@ -204,6 +214,19 @@ def normalize_code(raw: str) -> str:
     or with Arabic-Indic digits — Instagram accepts neither, so both are
     cleaned before the code is sent."""
     return "".join((raw or "").translate(_AR_DIGITS).split())
+
+
+def classify_code_input(raw: str) -> tuple[str, str]:
+    """At the code prompt the user may type a code, b (back) or q (quit)."""
+    token = (raw or "").strip().lower()
+    if token in ("q", "quit"):
+        return ("quit", "")
+    if token in ("b", "back"):
+        return ("back", "")
+    code = normalize_code(raw or "")
+    if not code:
+        return ("empty", "")
+    return ("code", code)
 
 
 def two_factor_succeeded(data, sid: str | None) -> bool:
@@ -297,27 +320,41 @@ class WebLogin:
             if not identifier:
                 raise ToolError("Two-factor is required but the reply has no verification id.")
             print(paint("Instagram needs a two-factor code — from SMS/WhatsApp, or a backup code from the app.", C.YEL))
-            code = normalize_code(code_prompt() or "")
-            if not code:
-                raise ToolError("No verification code entered — stopped.")
-            status2, text2 = self._request(
-                TWO_FACTOR_URL,
-                data={"username": username, "verificationCode": code, "identifier": identifier},
-                follow=True,
-            )
-            try:
-                data2 = json.loads(text2)
-            except ValueError:
-                data2 = {}
-            sid = self._cookie("sessionid")
-            if two_factor_succeeded(data2, sid):
-                return sid
-            detail = str(data2.get("message") or "") if isinstance(data2, dict) else ""
-            raise ToolError(
-                "Instagram did not accept the code"
-                + (f": {detail[:200]}" if detail else " and no session was made")
-                + " — stopped, no retry. (A rejected code is NOT used up — it stays valid.)"
-            )
+            attempts = 0
+            while True:
+                kind, code = classify_code_input(code_prompt() or "")
+                if kind == "quit":
+                    raise ToolError("Stopped by you.")
+                if kind == "back":
+                    raise _Back()
+                if kind == "empty":
+                    print(paint("Type the code, or b to go back, or q to quit.", C.YEL))
+                    continue
+                attempts += 1
+                status2, text2 = self._request(
+                    TWO_FACTOR_URL,
+                    data={"username": username, "verificationCode": code, "identifier": identifier},
+                    follow=True,
+                )
+                try:
+                    data2 = json.loads(text2)
+                except ValueError:
+                    data2 = {}
+                sid = self._cookie("sessionid")
+                if two_factor_succeeded(data2, sid):
+                    return sid
+                detail = str(data2.get("message") or "") if isinstance(data2, dict) else ""
+                detail = detail[:200] if detail else "no session was made"
+                if attempts >= MAX_CODE_ATTEMPTS:
+                    raise ToolError(
+                        f"Instagram did not accept the code: {detail} — "
+                        f"{MAX_CODE_ATTEMPTS} tries used, stopped so Instagram does not block code attempts. "
+                        "(A rejected code is NOT used up — it stays valid.)"
+                    )
+                print(paint(f"Instagram did not accept the code: {detail}", C.YEL))
+                print(paint(
+                    f"Try another code — try {attempts} of {MAX_CODE_ATTEMPTS} used, same login, "
+                    "no need to start over. Or b = back, q = quit.", C.DIM))
         message = str(data.get("message") or "")
         if "checkpoint" in message or data.get("checkpoint_url"):
             raise ToolError(
@@ -578,7 +615,7 @@ def ask_choice(prompt: str, valid: tuple[str, ...]) -> str:
         print(paint("Unclear choice — type the number as shown in the menu and try again.", C.YEL))
 
 
-def get_session() -> Session:
+def _get_session_once() -> Session:
     print(paint("Login method:", C.B))
     menu_item("1", "Paste a ready sessionid (or the whole cookie line — the tool extracts it)")
     menu_item("2", "Log in here in Termux (username + password)")
@@ -593,13 +630,33 @@ def get_session() -> Session:
     if not password:
         raise ValidationError("Password is empty — exited.")
     print(paint("Connecting to Instagram...", C.DIM))
-    raw_sid = WebLogin().login(
-        username, password,
-        code_prompt=lambda: input(paint("Two-factor code: ", C.CYN)),
-    )
+    try:
+        raw_sid = WebLogin().login(
+            username, password,
+            code_prompt=lambda: input(paint("Two-factor code (or b = back, q = quit): ", C.CYN)),
+        )
+    except _Back:
+        raise
+    except ToolError as e:
+        err_line(f"Login did not finish: {redact(str(e))}")
+        print(paint("What now?", C.B))
+        menu_item("1", "Back — change the username or password, or pick another login method")
+        menu_item("2", "Quit")
+        if ask_choice("Choose 1 or 2: ", ("1", "2")) == "1":
+            raise _Back()
+        raise
     session = Session.parse(raw_sid)
     ok_line("Logged in.")
     return session
+
+
+def get_session() -> Session:
+    while True:
+        try:
+            return _get_session_once()
+        except _Back:
+            print(paint("Back to the login step.", C.DIM))
+            print()
 
 
 # -------------------------------------------------------------- self-test ---
@@ -728,6 +785,12 @@ def self_test() -> int:
     check("login: 2fa success by redirect (no json)", two_factor_succeeded({}, "SID"))
     check("login: 2fa fail without session", not two_factor_succeeded({"status": "ok"}, None))
     check("login: 2fa fail on status fail", not two_factor_succeeded({"status": "fail", "authenticated": True}, "SID"))
+    check("login: code input plain", classify_code_input(" 123456 ") == ("code", "123456"))
+    check("login: code input spaced backup", classify_code_input("1234 5678") == ("code", "12345678"))
+    check("login: code input back", classify_code_input("B") == ("back", ""))
+    check("login: code input quit", classify_code_input("q") == ("quit", ""))
+    check("login: code input empty", classify_code_input("   ") == ("empty", ""))
+    check("login: code attempts capped at 3", MAX_CODE_ATTEMPTS == 3)
 
     check("ui: emoji counts as width 2", display_width("📷") == 2)
     check("ui: centered line fits width", display_width(center_line("IG TOOLS", 40)) == 40)
@@ -771,7 +834,7 @@ def banner() -> None:
     print(paint("Everything happens on your device: login goes to Instagram directly,", C.DIM))
     print(paint("and nothing (password or session) is saved or sent anywhere else.", C.DIM))
     print(paint("The session lives in memory only and dies after 1 hour.", C.DIM))
-    print(paint(center_line("© 2026 xxmagdyxx1  ·  IG Tools v6", w), C.DIM))
+    print(paint(center_line("© 2026 xxmagdyxx1  ·  IG Tools v7", w), C.DIM))
     print()
 
 
@@ -793,7 +856,7 @@ def main(argv: list[str]) -> int:
     if argv == ["--self-test"]:
         return self_test()
     if argv:
-        print("Usage: python3 ig_combined_v6.py [--self-test]")
+        print("Usage: python3 ig_combined_v7.py [--self-test]")
         return 2
     if _USE_COLOR:
         os.system("clear")
