@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# ig_combined_v7.py — ONE local-only Instagram tool (Termux), merging:
+# ig_combined_v8.py — ONE local-only Instagram tool (Termux), merging:
 # Copyright (c) 2026 xxmagdyxx1. All rights reserved.
 #   A) Hide / show followers & following lists (ig_hide_lists_v4)
 #   B) Read-only report: who does not follow you back (ig_not_following_back_v1)
@@ -20,6 +20,9 @@
 # callsite "account_privacy" — from the public MIT implementation by
 # DudeGeorgesTG (verified live on the owner's account 2026-11-12).
 #
+# v8 (2026-12-02): an unconfirmed hide/show now quotes Instagram's own reply
+#   details (its error messages + data shape) instead of a bare failure —
+#   same transparency fix the login got in v6.
 # v7 (2026-12-02): retry + back in the login flow (owner request) — a wrong
 #   code no longer kills the run: up to 3 code tries on the SAME login
 #   (capped so Instagram never blocks attempts), b = back to change the
@@ -47,8 +50,8 @@
 #   output is not a terminal or NO_COLOR is set). Logic unchanged from v1.
 #
 # Usage:
-#   python3 ig_combined_v7.py             -> menus on screen
-#   python3 ig_combined_v7.py --self-test -> offline checks, no network
+#   python3 ig_combined_v8.py             -> menus on screen
+#   python3 ig_combined_v8.py --self-test -> offline checks, no network
 #   igtools                               -> after running ig_install.sh once
 from __future__ import annotations
 
@@ -458,14 +461,40 @@ def execute_mutation(request: urllib.request.Request, session: Session) -> dict:
     return out
 
 
+def reply_error_summary(body) -> str:
+    """Short, safe summary of why a reply was not a confirmation: Instagram's
+    own error messages and the shape of its data block — never the whole body."""
+    if not isinstance(body, dict):
+        return "reply was not a JSON object"
+    parts: list[str] = []
+    errors = body.get("errors")
+    if isinstance(errors, list):
+        for e in errors[:3]:
+            if isinstance(e, dict) and e.get("message"):
+                parts.append(str(e["message"])[:160])
+            elif isinstance(e, str):
+                parts.append(e[:160])
+    for key in ("message", "error_type", "status"):
+        value = body.get(key)
+        if isinstance(value, (str, int)) and str(value) not in parts:
+            parts.append(f"{key}={value}")
+    data = body.get("data")
+    if isinstance(data, dict):
+        parts.append("data keys: " + ", ".join(list(data.keys())[:5]))
+    elif data is None and "data" in body:
+        parts.append("data is null")
+    return "; ".join(parts)[:300] if parts else "no error details in reply"
+
+
 def set_lists_hidden(session: Session, hidden: bool) -> None:
     session.check_alive()
     request = build_mutation_request(session, hidden)
     body = execute_mutation(request, session)
     if not is_confirmed(body, hidden):
         raise ToolError(
-            "Instagram did NOT confirm the change in its reply. No automatic retry — "
-            "check how the account looks first before trying again."
+            "Instagram did NOT confirm the change in its reply ("
+            + reply_error_summary(body)
+            + "). No automatic retry — check how the account looks first before trying again."
         )
 
 
@@ -698,6 +727,11 @@ def self_test() -> int:
     check("confirm: error payload rejected",
           not is_confirmed({"data": {ROOT_FIELD: {"value": True}}, "errors": [{"message": "x"}]}, True))
     check("confirm: empty body rejected", not is_confirmed({}, True))
+    check("confirm: error summary shows server message",
+          "bad doc" in reply_error_summary({"errors": [{"message": "bad doc"}], "data": None}))
+    check("confirm: error summary handles junk", reply_error_summary("junk") != "")
+    check("confirm: error summary notes data keys",
+          "data keys" in reply_error_summary({"data": {"other_field": {}}}))
     check("redact: session never survives redaction", dummy not in redact(f"leak {dummy} leak", dummy))
 
     check("login: enc_password format",
@@ -834,7 +868,7 @@ def banner() -> None:
     print(paint("Everything happens on your device: login goes to Instagram directly,", C.DIM))
     print(paint("and nothing (password or session) is saved or sent anywhere else.", C.DIM))
     print(paint("The session lives in memory only and dies after 1 hour.", C.DIM))
-    print(paint(center_line("© 2026 xxmagdyxx1  ·  IG Tools v7", w), C.DIM))
+    print(paint(center_line("© 2026 xxmagdyxx1  ·  IG Tools v8", w), C.DIM))
     print()
 
 
@@ -856,7 +890,7 @@ def main(argv: list[str]) -> int:
     if argv == ["--self-test"]:
         return self_test()
     if argv:
-        print("Usage: python3 ig_combined_v7.py [--self-test]")
+        print("Usage: python3 ig_combined_v8.py [--self-test]")
         return 2
     if _USE_COLOR:
         os.system("clear")
