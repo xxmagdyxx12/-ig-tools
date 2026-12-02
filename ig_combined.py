@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-# ig_combined_v4.py — ONE local-only Instagram tool (Termux), merging:
+# ig_combined_v5.py — ONE local-only Instagram tool (Termux), merging:
+# Copyright (c) 2026 xxmagdyxx1. All rights reserved.
 #   A) Hide / show followers & following lists (ig_hide_lists_v4)
 #   B) Read-only report: who does not follow you back (ig_not_following_back_v1)
 #
@@ -19,6 +20,9 @@
 # callsite "account_privacy" — from the public MIT implementation by
 # DudeGeorgesTG (verified live on the owner's account 2026-11-12).
 #
+# v5 (2026-12-02): new responsive banner (fits the real screen width,
+#   centered title, © xxmagdyxx1 line in the banner and at the end of
+#   every run) + a plain hint before the two-factor code prompt.
 # v4 (2026-12-02): PRIVACY HARDENING for public sharing —
 #   * NOTHING is saved anywhere: the report is shown on screen only
 #     (the old save-to-file option is removed), no logs, no files written.
@@ -32,8 +36,8 @@
 #   output is not a terminal or NO_COLOR is set). Logic unchanged from v1.
 #
 # Usage:
-#   python3 ig_combined_v4.py             -> menus on screen
-#   python3 ig_combined_v4.py --self-test -> offline checks, no network
+#   python3 ig_combined_v5.py             -> menus on screen
+#   python3 ig_combined_v5.py --self-test -> offline checks, no network
 #   igtools                               -> after running ig_install.sh once
 from __future__ import annotations
 
@@ -43,8 +47,10 @@ import http.cookiejar
 import json
 import os
 import re
+import shutil
 import sys
 import time
+import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -260,6 +266,7 @@ class WebLogin:
             identifier = info.get("two_factor_identifier")
             if not identifier:
                 raise ToolError("Two-factor is required but the reply has no verification id.")
+            print(paint("Instagram needs a two-factor code — check your authenticator app or SMS.", C.YEL))
             code = (code_prompt() or "").strip()
             if not code:
                 raise ToolError("No verification code entered — stopped.")
@@ -679,6 +686,10 @@ def self_test() -> int:
     wiped.wipe()
     check("privacy: wipe clears the session", wiped.sessionid == "" and wiped.user_id == "")
 
+    check("ui: emoji counts as width 2", display_width("📷") == 2)
+    check("ui: centered line fits width", display_width(center_line("IG TOOLS", 40)) == 40)
+    check("ui: term width in range", 40 <= term_width() <= 72)
+
     ok = True
     for name, passed in results:
         print(f"[{'PASS' if passed else 'FAIL'}] {name}")
@@ -689,15 +700,40 @@ def self_test() -> int:
 
 
 # ------------------------------------------------------------------- main ---
+def display_width(text: str) -> int:
+    return sum(2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1 for ch in text)
+
+
+def term_width() -> int:
+    try:
+        w = shutil.get_terminal_size().columns
+    except OSError:
+        w = 60
+    return max(40, min(w, 72))
+
+
+def center_line(text: str, width: int) -> str:
+    pad = max(0, width - display_width(text))
+    left = pad // 2
+    return " " * left + text + " " * (pad - left)
+
+
 def banner() -> None:
-    line = "═" * 58
-    print(paint(line, C.MAG, C.B))
-    print(paint("   📷  INSTAGRAM LOCAL TOOLS — one file, on your device", C.B, C.CYN))
-    print(paint(line, C.MAG, C.B))
+    w = term_width()
+    rule = "═" * w
+    print(paint(rule, C.MAG, C.B))
+    print(paint(center_line("📷  INSTAGRAM LOCAL TOOLS", w), C.B, C.CYN))
+    print(paint(center_line("Hide lists  •  Follow-back report", w), C.DIM))
+    print(paint(rule, C.MAG, C.B))
     print(paint("Everything happens on your device: login goes to Instagram directly,", C.DIM))
     print(paint("and nothing (password or session) is saved or sent anywhere else.", C.DIM))
     print(paint("The session lives in memory only and dies after 1 hour.", C.DIM))
+    print(paint(center_line("© 2026 xxmagdyxx1  ·  IG Tools v5", w), C.DIM))
     print()
+
+
+def footer() -> None:
+    print(paint(center_line("© 2026 xxmagdyxx1 — IG Tools", term_width()), C.DIM))
 
 
 def print_report(report: str) -> None:
@@ -714,7 +750,7 @@ def main(argv: list[str]) -> int:
     if argv == ["--self-test"]:
         return self_test()
     if argv:
-        print("Usage: python3 ig_combined_v4.py [--self-test]")
+        print("Usage: python3 ig_combined_v5.py [--self-test]")
         return 2
     if _USE_COLOR:
         os.system("clear")
@@ -753,6 +789,7 @@ def main(argv: list[str]) -> int:
         else:
             ok_line("Done: Instagram confirmed the setting (value=false). The lists are visible again.")
         print(paint("Check now from another account (one that follows you and one that does not) and tell me the result.", C.DIM))
+        footer()
         session.wipe()
         return 0
 
@@ -779,6 +816,7 @@ def main(argv: list[str]) -> int:
     print_report(report)
     print()
     print(paint("This report is shown on screen only — nothing was saved to any file.", C.DIM))
+    footer()
     session.wipe()
     return 0
 
