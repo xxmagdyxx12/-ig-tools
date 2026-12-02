@@ -1,0 +1,787 @@
+#!/usr/bin/env python3
+# ig_combined_v4.py — ONE local-only Instagram tool (Termux), merging:
+#   A) Hide / show followers & following lists (ig_hide_lists_v4)
+#   B) Read-only report: who does not follow you back (ig_not_following_back_v1)
+#
+# Safety properties (same as both parents):
+# - Everything runs on YOUR device. Login goes only to instagram.com.
+# - Session/password live in memory only: never stored, never logged,
+#   redacted from every message this script prints.
+# - The hide/show action counts as done ONLY when Instagram's reply
+#   confirms the exact value. An empty HTTP 200 body is a FAILURE.
+# - The report is GET-only: nothing is followed/unfollowed/changed.
+#   One gentle pass, no retries; stops at once on 429 / login_required /
+#   checkpoint and never shows partial numbers as a complete report.
+# - Menus accept Arabic-Indic digits (١٢٣) and re-ask on unclear input.
+#
+# The hide/show request: POST i.instagram.com/graphql/query, mutation
+# IGSettingsBooleanMutation, setting_id "hide_followers_following_list",
+# callsite "account_privacy" — from the public MIT implementation by
+# DudeGeorgesTG (verified live on the owner's account 2026-11-12).
+#
+# v4 (2026-12-02): PRIVACY HARDENING for public sharing —
+#   * NOTHING is saved anywhere: the report is shown on screen only
+#     (the old save-to-file option is removed), no logs, no files written.
+#   * The session lives in memory only and DIES AFTER 1 HOUR: the tool
+#     checks the session age before every request and stops when the
+#     hour is over. Closing the tool wipes it at once.
+#   * All text is simple English.
+# v3 (2026-12-02): clears the terminal screen at startup (interactive runs
+#   only), so the tool always opens on a clean screen. Logic unchanged.
+# v2 (2026-12-02): professional colored UI (ANSI colors, auto-off when the
+#   output is not a terminal or NO_COLOR is set). Logic unchanged from v1.
+#
+# Usage:
+#   python3 ig_combined_v4.py             -> menus on screen
+#   python3 ig_combined_v4.py --self-test -> offline checks, no network
+#   igtools                               -> after running ig_install.sh once
+from __future__ import annotations
+
+import base64
+import getpass
+import http.cookiejar
+import json
+import os
+import re
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from dataclasses import dataclass
+
+# ------------------------------------------------------------ constants ---
+ENDPOINT = "https://i.instagram.com/graphql/query"
+CLIENT_DOC_ID = "2669261950526978627082629536"
+APP_ID_MOBILE = "124024574287414"
+APP_ID_WEB = "936619743392459"
+SETTING_ID = "hide_followers_following_list"
+ROOT_FIELD = "xdt_api__v1__settings__set_bool"
+UA_MOBILE = "Instagram 453.0.0 Android"
+UA_WEB = ("Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 "
+          "(KHTML, like Gecko) Chrome/120.0 Mobile Safari/537.36")
+API_BASE = "https://i.instagram.com/api/v1"
+LOGIN_PAGE_URL = "https://www.instagram.com/accounts/login/"
+LOGIN_AJAX_URL = "https://www.instagram.com/api/v1/web/accounts/login/ajax/"
+TWO_FACTOR_URL = LOGIN_AJAX_URL + "two_factor/"
+TIMEOUT = 30
+SESSION_TTL_S = 3600  # the session dies 1 hour after login — hard limit
+PAGE_SIZE = 100
+MAX_PAGES = 400
+PAGE_PAUSE_S = 1.2
+
+
+# --------------------------------------------------------------- colors ---
+_USE_COLOR = sys.stdout.isatty() and not os.environ.get("NO_COLOR")
+
+
+class C:
+    R = "\033[0m"
+    B = "\033[1m"
+    DIM = "\033[2m"
+    RED = "\033[91m"
+    GRN = "\033[92m"
+    YEL = "\033[93m"
+    MAG = "\033[95m"
+    CYN = "\033[96m"
+
+
+def paint(text: str, *codes: str) -> str:
+    if not _USE_COLOR or not codes:
+        return text
+    return "".join(codes) + text + C.R
+
+
+def ok_line(text: str) -> None:
+    print(paint("✔ " + text, C.B, C.GRN))
+
+
+def err_line(text: str) -> None:
+    print(paint("✖ " + text, C.B, C.RED))
+
+
+def menu_item(num: str, text: str) -> None:
+    print(paint(f" {num}) ", C.B, C.CYN) + text)
+
+
+class ToolError(Exception):
+    pass
+
+
+class ValidationError(ToolError):
+    pass
+
+
+# ---------------------------------------------------------------- session ---
+@dataclass
+class Session:
+    user_id: str
+    sessionid: str
+    created_at: float = 0.0
+
+    def age_s(self) -> float:
+        return time.time() - self.created_at
+
+    def check_alive(self) -> None:
+        if self.age_s() > SESSION_TTL_S:
+            raise ToolError(
+                "Session expired: the 1-hour limit is over. Nothing was saved — "
+                "run the tool again and log in fresh."
+            )
+
+    def wipe(self) -> None:
+        self.sessionid = ""
+        self.user_id = ""
+
+    @property
+    def cookie_header(self) -> str:
+        return f"sessionid={self.sessionid}; ds_user_id={self.user_id}"
+
+    @property
+    def bearer(self) -> str:
+        token_obj = {
+            "ds_user_id": self.user_id,
+            "sessionid": self.sessionid,
+            "should_use_header_over_cookies": True,
+        }
+        raw = json.dumps(token_obj, separators=(",", ":")).encode()
+        return "Bearer IGT:2:" + base64.b64encode(raw).decode()
+
+    @classmethod
+    def parse(cls, raw: str) -> "Session":
+        raw = (raw or "").strip()
+        hdr = re.search(r"sessionid=([^;\s\"']+)", raw)
+        if hdr:
+            raw = hdr.group(1)
+        elif '"sessionid"' in raw:
+            js = re.search(r'"name"\s*:\s*"sessionid"[^}]*?"value"\s*:\s*"([^"]+)"', raw)
+            if js:
+                raw = js.group(1)
+        raw = raw.strip().strip('"').strip("'")
+        if not raw:
+            raise ValidationError("The session value is empty.")
+        if any(ord(c) <= 32 or ord(c) >= 127 or c in ';,"\\' for c in raw):
+            raise ValidationError("The session value has bad characters — make sure you copied only the sessionid value.")
+        m = re.fullmatch(r"([1-9][0-9]*)(?::|%3[aA]).+", raw)
+        if not m:
+            raise ValidationError(
+                "Wrong sessionid shape: it must start with a number (your user id) then ':' or '%3A'."
+            )
+        return cls(user_id=m.group(1), sessionid=raw, created_at=time.time())
+
+
+def redact(text: str, *secrets: str) -> str:
+    out = text
+    for s in secrets:
+        if s:
+            out = out.replace(s, "***")
+            enc = urllib.parse.quote(s, safe="")
+            if enc != s:
+                out = out.replace(enc, "***")
+    return out
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+# -------------------------------------------------------------- web login ---
+class WebLogin:
+    """instagram.com web login performed locally; cookies live in memory."""
+
+    def __init__(self) -> None:
+        self.jar = http.cookiejar.CookieJar()
+        self.opener = urllib.request.build_opener(
+            urllib.request.HTTPCookieProcessor(self.jar), _NoRedirect()
+        )
+
+    def _request(self, url: str, data: dict | None = None) -> tuple[int, str]:
+        headers = {
+            "User-Agent": UA_WEB,
+            "X-IG-App-ID": APP_ID_WEB,
+            "Accept": "application/json, text/plain, */*",
+            "Referer": LOGIN_PAGE_URL,
+        }
+        body = None
+        if data is not None:
+            body = urllib.parse.urlencode(data).encode()
+            headers["Content-Type"] = "application/x-www-form-urlencoded"
+            headers["X-Requested-With"] = "XMLHttpRequest"
+            csrf = self._cookie("csrftoken")
+            if csrf:
+                headers["X-CSRFToken"] = csrf
+        req = urllib.request.Request(
+            url, data=body, headers=headers,
+            method="POST" if data is not None else "GET",
+        )
+        try:
+            with self.opener.open(req, timeout=TIMEOUT) as resp:
+                return resp.status, resp.read().decode("utf-8", "replace")
+        except urllib.error.HTTPError as e:
+            return e.code, e.read().decode("utf-8", "replace")
+        except urllib.error.URLError as e:
+            raise ToolError(f"Network problem during login: {e.reason}") from e
+
+    def _cookie(self, name: str) -> str | None:
+        for c in self.jar:
+            if c.name == name and c.value:
+                return c.value
+        return None
+
+    @staticmethod
+    def enc_password(password: str, timestamp: int | None = None) -> str:
+        ts = int(time.time()) if timestamp is None else timestamp
+        return f"#PWD_INSTAGRAM_BROWSER:0:{ts}:{password}"
+
+    def login(self, username: str, password: str, code_prompt) -> str:
+        self._request(LOGIN_PAGE_URL)
+        if not self._cookie("csrftoken"):
+            raise ToolError("Instagram did not give a session start token (csrftoken) — try again in a little while.")
+        payload = {
+            "enc_password": self.enc_password(password),
+            "username": username,
+            "queryParams": "{}",
+            "optIntoOneTap": "false",
+            "trustedDeviceRecords": "{}",
+        }
+        status, text = self._request(LOGIN_AJAX_URL, data=payload)
+        try:
+            data = json.loads(text)
+        except ValueError:
+            raise ToolError(f"Login reply not understood (HTTP {status}).")
+        if not isinstance(data, dict):
+            raise ToolError("Login reply not understood.")
+        sid = self._cookie("sessionid")
+        if data.get("authenticated") and sid:
+            return sid
+        if data.get("two_factor_required"):
+            info = data.get("two_factor_info") or {}
+            identifier = info.get("two_factor_identifier")
+            if not identifier:
+                raise ToolError("Two-factor is required but the reply has no verification id.")
+            code = (code_prompt() or "").strip()
+            if not code:
+                raise ToolError("No verification code entered — stopped.")
+            status2, text2 = self._request(
+                TWO_FACTOR_URL,
+                data={"username": username, "verificationCode": code, "identifier": identifier},
+            )
+            try:
+                data2 = json.loads(text2)
+            except ValueError:
+                raise ToolError(f"Code confirmation reply not understood (HTTP {status2}).")
+            sid = self._cookie("sessionid")
+            if isinstance(data2, dict) and data2.get("authenticated") and sid:
+                return sid
+            raise ToolError("The code was not accepted or no session was made — stopped, no retry.")
+        message = str(data.get("message") or "")
+        if "checkpoint" in message or data.get("checkpoint_url"):
+            raise ToolError(
+                "Instagram asked for an identity check (checkpoint). Open the official app and approve "
+                "the login, then use the paste-sessionid method instead of logging in here."
+            )
+        if data.get("user") is False:
+            raise ToolError("This username does not exist on Instagram.")
+        if data.get("status") == "fail" or status in (400, 403):
+            raise ToolError("Login refused — check the username and password. Stopped, no retry.")
+        raise ToolError("Login did not finish for an unclear reason — stopped, no retry.")
+
+
+# ------------------------------------------------------- settings mutation ---
+def build_mutation_request(session: Session, value: bool) -> urllib.request.Request:
+    body = {
+        "method": "post",
+        "format": "json",
+        "server_timestamps": "true",
+        "locale": "user",
+        "fb_api_req_friendly_name": "IGSettingsBooleanMutation",
+        "client_doc_id": CLIENT_DOC_ID,
+        "variables": json.dumps({
+            "setting_id": SETTING_ID,
+            "allow_error_codes": True,
+            "callsite": "account_privacy",
+            "value": value,
+        }),
+    }
+    headers = {
+        "Authorization": session.bearer,
+        "Cookie": session.cookie_header,
+        "IG-INTENDED-USER-ID": session.user_id,
+        "X-IG-App-ID": APP_ID_MOBILE,
+        "X-Auth-Type": "instagram",
+        "User-Agent": "Instagram 453.0.0",
+        "Content-Type": "application/x-www-form-urlencoded",
+        "Accept-Encoding": "identity",
+        "X-GraphQL-Client-Library": "pando",
+        "X-FB-Friendly-Name": "IGSettingsBooleanMutation",
+    }
+    return urllib.request.Request(
+        ENDPOINT,
+        data=urllib.parse.urlencode(body).encode(),
+        headers=headers,
+        method="POST",
+    )
+
+
+def is_confirmed(body, target: bool) -> bool:
+    if not isinstance(body, dict):
+        return False
+    if body.get("errors") or body.get("error") or body.get("status") == "fail":
+        return False
+    data = body.get("data")
+    if not isinstance(data, dict):
+        return False
+    matches = [v for k, v in data.items() if k == ROOT_FIELD or k.startswith(ROOT_FIELD + "(")]
+    if len(matches) != 1 or not isinstance(matches[0], dict):
+        return False
+    result = matches[0]
+    if result.get("value") is not target:
+        return False
+    return not any(
+        result.get(k)
+        for k in ("error_name_value", "errorNameValue", "fallback_message", "fallbackMessage")
+    )
+
+
+def execute_mutation(request: urllib.request.Request, session: Session) -> dict:
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
+    try:
+        with opener.open(request, timeout=TIMEOUT) as resp:
+            raw = resp.read(1024 * 1024 + 1)
+    except urllib.error.HTTPError as e:
+        raw = e.read(16385) if hasattr(e, "read") else b""
+        details: dict = {}
+        try:
+            parsed = json.loads(raw)
+            if isinstance(parsed, dict):
+                details = {k: parsed[k] for k in ("message", "error_type", "status", "code")
+                           if isinstance(parsed.get(k), (str, int, bool))}
+        except (ValueError, UnicodeError):
+            pass
+        msg = json.dumps(details, ensure_ascii=False) if details else "no JSON error details."
+        raise ToolError(f"Instagram replied HTTP {e.code}: {redact(msg[:800], session.sessionid, session.bearer)}") from None
+    except urllib.error.URLError as e:
+        raise ToolError(f"Network/TLS problem: {e.reason}") from None
+    except TimeoutError:
+        raise ToolError("The request took too long and stopped. State is NOT confirmed — check the account before retrying.") from None
+    if len(raw) > 1024 * 1024:
+        raise ToolError("Instagram's reply was larger than expected — treat the change as NOT confirmed.")
+    if not raw.strip():
+        raise ToolError("Instagram replied with an empty body (HTTP 200, no content) — that is NOT a success; state is unconfirmed.")
+    try:
+        out = json.loads(raw)
+    except (ValueError, UnicodeError):
+        raise ToolError("Instagram's reply is not valid JSON — state is unconfirmed.") from None
+    if not isinstance(out, dict):
+        raise ToolError("Instagram's reply has an unexpected shape — state is unconfirmed.")
+    return out
+
+
+def set_lists_hidden(session: Session, hidden: bool) -> None:
+    session.check_alive()
+    request = build_mutation_request(session, hidden)
+    body = execute_mutation(request, session)
+    if not is_confirmed(body, hidden):
+        raise ToolError(
+            "Instagram did NOT confirm the change in its reply. No automatic retry — "
+            "check how the account looks first before trying again."
+        )
+
+
+# --------------------------------------------------------------- api read ---
+@dataclass
+class IgUser:
+    pk: str
+    username: str
+    full_name: str
+    is_verified: bool
+    is_private: bool
+
+
+def parse_users_page(text: str) -> tuple[list[IgUser], str | None]:
+    try:
+        data = json.loads(text)
+    except ValueError:
+        raise ToolError("List reply is not valid JSON.")
+    if not isinstance(data, dict):
+        raise ToolError("List reply not understood.")
+    status = str(data.get("status") or "")
+    message = str(data.get("message") or "")
+    if status != "ok":
+        if "login_required" in message or "not-logged-in" in message:
+            raise ToolError("Session not accepted (login_required) — this session ended or was closed.")
+        if "checkpoint" in message:
+            raise ToolError("Instagram asked for an identity check (checkpoint) — open the official app first.")
+        if "rate" in message or "limit" in message:
+            raise ToolError("Instagram said wait (rate limit) — stopped at once.")
+        raise ToolError(f"List not fetched: status={status or '?'}")
+    users: list[IgUser] = []
+    for u in data.get("users") or []:
+        if not isinstance(u, dict):
+            continue
+        pk = str(u.get("pk") or u.get("id") or "")
+        username = str(u.get("username") or "")
+        if not pk or not username:
+            continue
+        users.append(IgUser(
+            pk=pk,
+            username=username,
+            full_name=str(u.get("full_name") or ""),
+            is_verified=bool(u.get("is_verified")),
+            is_private=bool(u.get("is_private")),
+        ))
+    nxt = data.get("next_max_id")
+    return users, (str(nxt) if nxt else None)
+
+
+class Reader:
+    """One gentle read pass over followers/following. GET only."""
+
+    def __init__(self, session: Session, fetch=None, pause: float = PAGE_PAUSE_S):
+        self.session = session
+        self._fetch = fetch or self._real_fetch
+        self.pause = pause
+
+    def _real_fetch(self, url: str) -> tuple[int, str]:
+        headers = {
+            "User-Agent": UA_MOBILE,
+            "X-IG-App-ID": APP_ID_MOBILE,
+            "Accept": "application/json",
+            "Cookie": self.session.cookie_header,
+            "Authorization": self.session.bearer,
+            "IG-INTENDED-USER-ID": self.session.user_id,
+        }
+        req = urllib.request.Request(url, headers=headers, method="GET")
+        opener = urllib.request.build_opener(_NoRedirect())
+        try:
+            with opener.open(req, timeout=TIMEOUT) as resp:
+                return resp.status, resp.read().decode("utf-8", "replace")
+        except urllib.error.HTTPError as e:
+            return e.code, e.read().decode("utf-8", "replace")
+        except urllib.error.URLError as e:
+            raise ToolError(f"Network problem: {e.reason}") from e
+
+    def fetch_all(self, kind: str, progress) -> list[IgUser]:
+        seen: dict[str, IgUser] = {}
+        max_id: str | None = None
+        for page in range(1, MAX_PAGES + 1):
+            self.session.check_alive()
+            params = {"count": str(PAGE_SIZE), "search_surface": "follow_list_page"}
+            if max_id:
+                params["max_id"] = max_id
+            url = f"{API_BASE}/friendships/{self.session.user_id}/{kind}/?" + urllib.parse.urlencode(params)
+            status, text = self._fetch(url)
+            if status == 429:
+                raise ToolError("Instagram said wait (HTTP 429) — stopped at once. A partial report will NOT be shown as complete.")
+            if status in (401, 403):
+                raise ToolError(f"Session refused (HTTP {status}) — the session ended or needs approval in the app.")
+            if status != 200:
+                raise ToolError(f"Unexpected reply (HTTP {status}) while fetching {kind}.")
+            users, nxt = parse_users_page(text)
+            for u in users:
+                seen[u.pk] = u
+            progress(kind, page, len(seen))
+            if not nxt:
+                return list(seen.values())
+            max_id = nxt
+            if page < MAX_PAGES:
+                time.sleep(self.pause)
+        raise ToolError(f"The list is longer than the safe limit ({MAX_PAGES} pages) — stopped instead of pushing the account harder.")
+
+
+def diff_lists(followers: list[IgUser], following: list[IgUser]) -> tuple[list[IgUser], list[IgUser]]:
+    follower_ids = {u.pk for u in followers}
+    following_ids = {u.pk for u in following}
+    not_back = sorted((u for u in following if u.pk not in follower_ids),
+                      key=lambda u: u.username.lower())
+    fans = sorted((u for u in followers if u.pk not in following_ids),
+                  key=lambda u: u.username.lower())
+    return not_back, fans
+
+
+def render_report(followers: list[IgUser], following: list[IgUser]) -> str:
+    not_back, fans = diff_lists(followers, following)
+    lines = []
+    lines.append(f"Followers: {len(followers)} | Following: {len(following)}")
+    lines.append("")
+    lines.append(f"— You follow them, they do not follow you back ({len(not_back)}):")
+    for u in not_back:
+        mark = " ✓" if u.is_verified else (" (private)" if u.is_private else "")
+        name = f" — {u.full_name}" if u.full_name else ""
+        lines.append(f"@{u.username}{name}{mark}")
+    lines.append("")
+    lines.append(f"— They follow you, you do not follow them back ({len(fans)}):")
+    for u in fans:
+        mark = " ✓" if u.is_verified else (" (private)" if u.is_private else "")
+        name = f" — {u.full_name}" if u.full_name else ""
+        lines.append(f"@{u.username}{name}{mark}")
+    return "\n".join(lines)
+
+
+# ------------------------------------------------------------------ menus ---
+_AR_DIGITS = str.maketrans("١٢٣٤٥٦٧٨٩٠۱۲۳۴۵۶۷۸۹۰", "12345678901234567890")
+
+
+def normalize_choice(text: str) -> str:
+    return (text or "").translate(_AR_DIGITS).strip()
+
+
+def ask_choice(prompt: str, valid: tuple[str, ...]) -> str:
+    while True:
+        c = normalize_choice(input(paint(prompt, C.B, C.CYN)))
+        if c in valid:
+            return c
+        print(paint("Unclear choice — type the number as shown in the menu and try again.", C.YEL))
+
+
+def get_session() -> Session:
+    print(paint("Login method:", C.B))
+    menu_item("1", "Paste a ready sessionid (or the whole cookie line — the tool extracts it)")
+    menu_item("2", "Log in here in Termux (username + password)")
+    method = ask_choice("Choose 1 or 2: ", ("1", "2"))
+    if method == "1":
+        raw = getpass.getpass(paint("Paste the sessionid value or the whole cookie line here (input is hidden): ", C.CYN))
+        return Session.parse(raw)
+    username = input(paint("Instagram username: ", C.CYN)).strip()
+    if not username:
+        raise ValidationError("Username is empty — exited.")
+    password = getpass.getpass(paint("Password (input is hidden): ", C.CYN))
+    if not password:
+        raise ValidationError("Password is empty — exited.")
+    print(paint("Connecting to Instagram...", C.DIM))
+    raw_sid = WebLogin().login(
+        username, password,
+        code_prompt=lambda: getpass.getpass(paint("Two-factor code (input is hidden): ", C.CYN)),
+    )
+    session = Session.parse(raw_sid)
+    ok_line("Logged in.")
+    return session
+
+
+# -------------------------------------------------------------- self-test ---
+def self_test() -> int:
+    results: list[tuple[str, bool]] = []
+
+    def check(name: str, cond: bool) -> None:
+        results.append((name, bool(cond)))
+
+    dummy = "123456789%3AABCdefGHI%3A12%3Axyz-token-part"
+    s = Session.parse(dummy)
+    check("parse: user id extracted", s.user_id == "123456789")
+    check("parse: 'sessionid=' prefix tolerated", Session.parse("sessionid=" + dummy).user_id == "123456789")
+    check("parse: full cookie header accepted",
+          Session.parse(f"csrftoken=tok123; ds_user_id=123456789; sessionid={dummy}; mid=zzz").sessionid == dummy)
+    check("parse: cookie-editor JSON accepted",
+          Session.parse('[{"name": "sessionid", "value": "' + dummy + '"}]').user_id == "123456789")
+    for bad in ("not-a-session", ""):
+        try:
+            Session.parse(bad)
+            check(f"parse: {bad!r} rejected", False)
+        except ValidationError:
+            check(f"parse: {bad!r} rejected", True)
+
+    req = build_mutation_request(s, True)
+    sent = urllib.parse.parse_qs(req.data.decode())
+    variables = json.loads(sent["variables"][0])
+    check("mutation: endpoint", req.full_url == ENDPOINT)
+    check("mutation: setting_id", variables.get("setting_id") == SETTING_ID)
+    check("mutation: value true", variables.get("value") is True)
+    check("mutation: callsite", variables.get("callsite") == "account_privacy")
+    check("mutation: doc id", sent["client_doc_id"][0] == CLIENT_DOC_ID)
+    check("mutation: auth scheme", req.headers.get("Authorization", "").startswith("Bearer IGT:2:"))
+    check("mutation: cookie carries session", dummy in req.headers.get("Cookie", ""))
+
+    check("confirm: value=true accepted for hide", is_confirmed({"data": {ROOT_FIELD: {"value": True}}}, True))
+    check("confirm: value=false accepted for show", is_confirmed({"data": {ROOT_FIELD: {"value": False}}}, False))
+    check("confirm: wrong value rejected", not is_confirmed({"data": {ROOT_FIELD: {"value": True}}}, False))
+    check("confirm: error payload rejected",
+          not is_confirmed({"data": {ROOT_FIELD: {"value": True}}, "errors": [{"message": "x"}]}, True))
+    check("confirm: empty body rejected", not is_confirmed({}, True))
+    check("redact: session never survives redaction", dummy not in redact(f"leak {dummy} leak", dummy))
+
+    check("login: enc_password format",
+          WebLogin.enc_password("p@ss w0rd", 1700000000) == "#PWD_INSTAGRAM_BROWSER:0:1700000000:p@ss w0rd")
+    wl = WebLogin()
+    check("login: jar starts empty", wl._cookie("sessionid") is None)
+
+    def mkuser(pk, un):
+        return {"pk": pk, "username": un, "full_name": un.title(),
+                "is_verified": False, "is_private": False}
+
+    pages = {
+        ("followers", None): {"status": "ok", "big_list": True, "next_max_id": "f2",
+                              "users": [mkuser("1", "ali"), mkuser("2", "mona")]},
+        ("followers", "f2"): {"status": "ok", "big_list": False,
+                              "users": [mkuser("3", "sara")]},
+        ("following", None): {"status": "ok", "big_list": True, "next_max_id": "g2",
+                              "users": [mkuser("2", "mona"), mkuser("4", "omar")]},
+        ("following", "g2"): {"status": "ok", "big_list": False,
+                              "users": [mkuser("5", "laila"), mkuser("1", "ali")]},
+    }
+
+    def fake_fetch_factory(table, fail_status=None):
+        def fetch(url: str):
+            if fail_status:
+                return fail_status, ""
+            q = urllib.parse.parse_qs(urllib.parse.urlparse(url).query)
+            kind = "followers" if "/followers/" in url else "following"
+            key = (kind, (q.get("max_id") or [None])[0])
+            return 200, json.dumps(table[key])
+        return fetch
+
+    r = Reader(s, fetch=fake_fetch_factory(pages), pause=0)
+    followers = r.fetch_all("followers", lambda *a: None)
+    following = r.fetch_all("following", lambda *a: None)
+    check("read: followers paginated fully", len(followers) == 3)
+    check("read: following paginated fully", len(following) == 4)
+    not_back, fans = diff_lists(followers, following)
+    check("diff: not-following-back = laila+omar",
+          [u.username for u in not_back] == ["laila", "omar"])
+    check("diff: fans = sara", [u.username for u in fans] == ["sara"])
+    report = render_report(followers, following)
+    check("report: counts line present", "Followers: 3 | Following: 4" in report)
+
+    r429 = Reader(s, fetch=fake_fetch_factory(pages, fail_status=429), pause=0)
+    try:
+        r429.fetch_all("followers", lambda *a: None)
+        check("read: 429 stops loudly", False)
+    except ToolError:
+        check("read: 429 stops loudly", True)
+
+    bad = {"status": "fail", "message": "login_required"}
+    rbad = Reader(s, fetch=lambda url: (200, json.dumps(bad)), pause=0)
+    try:
+        rbad.fetch_all("followers", lambda *a: None)
+        check("read: login_required stops loudly", False)
+    except ToolError:
+        check("read: login_required stops loudly", True)
+
+    check("menu: arabic digit ١ normalized", normalize_choice("١") == "1")
+    check("menu: arabic digit ٣ normalized", normalize_choice(" ٣ ") == "3")
+    check("menu: ascii digit unchanged", normalize_choice("2") == "2")
+
+    check("privacy: session TTL is 1 hour", SESSION_TTL_S == 3600)
+    fresh = Session.parse(dummy)
+    try:
+        fresh.check_alive()
+        check("privacy: fresh session is alive", True)
+    except ToolError:
+        check("privacy: fresh session is alive", False)
+    old = Session.parse(dummy)
+    old.created_at = time.time() - 3601
+    try:
+        old.check_alive()
+        check("privacy: session older than 1 hour is dead", False)
+    except ToolError:
+        check("privacy: session older than 1 hour is dead", True)
+    wiped = Session.parse(dummy)
+    wiped.wipe()
+    check("privacy: wipe clears the session", wiped.sessionid == "" and wiped.user_id == "")
+
+    ok = True
+    for name, passed in results:
+        print(f"[{'PASS' if passed else 'FAIL'}] {name}")
+        ok = ok and passed
+    print(f"SELF-TEST: {sum(1 for _, p in results if p)}/{len(results)} —",
+          "ALL PASS" if ok else "FAILURES PRESENT")
+    return 0 if ok else 1
+
+
+# ------------------------------------------------------------------- main ---
+def banner() -> None:
+    line = "═" * 58
+    print(paint(line, C.MAG, C.B))
+    print(paint("   📷  INSTAGRAM LOCAL TOOLS — one file, on your device", C.B, C.CYN))
+    print(paint(line, C.MAG, C.B))
+    print(paint("Everything happens on your device: login goes to Instagram directly,", C.DIM))
+    print(paint("and nothing (password or session) is saved or sent anywhere else.", C.DIM))
+    print(paint("The session lives in memory only and dies after 1 hour.", C.DIM))
+    print()
+
+
+def print_report(report: str) -> None:
+    for line in report.splitlines():
+        if line.startswith("—"):
+            print(paint(line, C.B, C.CYN))
+        elif line.startswith("Followers:"):
+            print(paint(line, C.B))
+        else:
+            print(line)
+
+
+def main(argv: list[str]) -> int:
+    if argv == ["--self-test"]:
+        return self_test()
+    if argv:
+        print("Usage: python3 ig_combined_v4.py [--self-test]")
+        return 2
+    if _USE_COLOR:
+        os.system("clear")
+    banner()
+    print(paint("What do you want to do?", C.B))
+    menu_item("1", "Hide followers / following lists")
+    menu_item("2", "Show the lists again (undo the hide)")
+    menu_item("3", "Report: who does not follow me back (read only)")
+    try:
+        action = ask_choice("Choose 1, 2 or 3: ", ("1", "2", "3"))
+        print()
+        session = get_session()
+    except ValidationError as e:
+        err_line(f"Session error: {e}")
+        return 2
+    except ToolError as e:
+        err_line(f"Login did not finish: {redact(str(e))}")
+        return 1
+    except (KeyboardInterrupt, EOFError):
+        print("\nCancelled by you before anything ran.")
+        return 130
+
+    if action in ("1", "2"):
+        hidden = action == "1"
+        try:
+            set_lists_hidden(session, hidden)
+        except ToolError as e:
+            err_line(f"Not confirmed: {redact(str(e), session.sessionid, session.bearer)}")
+            session.wipe()
+            return 1
+        except KeyboardInterrupt:
+            print("\nCancelled by you. If a request was already sent, the state may have changed — check the account before retrying.")
+            return 130
+        if hidden:
+            ok_line("Done: Instagram confirmed the setting (value=true). The lists are hidden.")
+        else:
+            ok_line("Done: Instagram confirmed the setting (value=false). The lists are visible again.")
+        print(paint("Check now from another account (one that follows you and one that does not) and tell me the result.", C.DIM))
+        session.wipe()
+        return 0
+
+    # action == "3": read-only report
+    def progress(kind: str, page: int, total: int) -> None:
+        label = "followers" if kind == "followers" else "following"
+        print(paint(f"Fetching {label}... page {page} — so far {total}", C.DIM), flush=True)
+
+    try:
+        reader = Reader(session)
+        followers = reader.fetch_all("followers", progress)
+        following = reader.fetch_all("following", progress)
+    except ToolError as e:
+        err_line(f"Reading stopped: {redact(str(e), session.sessionid, session.bearer)}")
+        print(paint("Any numbers collected so far are incomplete and will not be shown as a full report.", C.YEL))
+        session.wipe()
+        return 1
+    except KeyboardInterrupt:
+        print("\nCancelled by you during reading — no full report.")
+        return 130
+
+    report = render_report(followers, following)
+    print()
+    print_report(report)
+    print()
+    print(paint("This report is shown on screen only — nothing was saved to any file.", C.DIM))
+    session.wipe()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))
