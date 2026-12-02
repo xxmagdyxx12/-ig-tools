@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# ig_combined_v9.py — ONE local-only Instagram tool (Termux), merging:
+# ig_combined_v10.py — ONE local-only Instagram tool (Termux), merging:
 # Copyright (c) 2026 xxmagdyxx1. All rights reserved.
 #   A) Hide / show followers & following lists (ig_hide_lists_v4)
 #   B) Read-only report: who does not follow you back (ig_not_following_back_v1)
@@ -38,6 +38,11 @@
 #   the confirmation follows redirects like a browser, success is judged
 #   the way working tools judge it (session cookie + status ok), and a
 #   rejection now shows Instagram's own message instead of hiding it.
+# v10 (2026-12-02): session saving (owner's explicit order, replacing the
+#   v4 memory-only rule): after one login the session is kept on the device
+#   (private home folder, owner-only file) for 1 hour or until Log out
+#   (menu option 4), which deletes it completely. The password is still
+#   never saved, and reports are still never written to a file.
 # v5 (2026-12-02): new responsive banner (fits the real screen width,
 #   centered title, © xxmagdyxx1 line in the banner and at the end of
 #   every run) + a plain hint before the two-factor code prompt.
@@ -54,8 +59,8 @@
 #   output is not a terminal or NO_COLOR is set). Logic unchanged from v1.
 #
 # Usage:
-#   python3 ig_combined_v9.py             -> menus on screen
-#   python3 ig_combined_v9.py --self-test -> offline checks, no network
+#   python3 ig_combined_v10.py             -> menus on screen
+#   python3 ig_combined_v10.py --self-test -> offline checks, no network
 #   igtools                               -> after running ig_install.sh once
 from __future__ import annotations
 
@@ -90,6 +95,7 @@ LOGIN_AJAX_URL = "https://www.instagram.com/api/v1/web/accounts/login/ajax/"
 TWO_FACTOR_URL = LOGIN_AJAX_URL + "two_factor/"
 TIMEOUT = 30
 SESSION_TTL_S = 3600  # the session dies 1 hour after login — hard limit
+SESSION_FILE = os.path.join(os.path.expanduser("~"), ".igtools_session.json")
 MAX_CODE_ATTEMPTS = 3  # code tries per login — capped so Instagram never blocks attempts
 PAGE_SIZE = 100
 MAX_PAGES = 400
@@ -154,7 +160,7 @@ class Session:
     def check_alive(self) -> None:
         if self.age_s() > SESSION_TTL_S:
             raise ToolError(
-                "Session expired: the 1-hour limit is over. Nothing was saved — "
+                "Session expired: the 1-hour limit is over — "
                 "run the tool again and log in fresh."
             )
 
@@ -197,6 +203,48 @@ class Session:
                 "Wrong sessionid shape: it must start with a number (your user id) then ':' or '%3A'."
             )
         return cls(user_id=m.group(1), sessionid=raw, created_at=time.time())
+
+
+def save_session_file(session: Session) -> None:
+    """Keep the session on THIS device only (owner's explicit request): a
+    small file in the private home folder with owner-only permissions and a
+    1-hour life. The password is never saved — only the session Instagram
+    already made. Anyone holding this file holds the account, so Log out
+    (menu option 4) deletes it completely."""
+    payload = {"sessionid": session.sessionid, "user_id": session.user_id,
+               "created_at": session.created_at}
+    tmp = SESSION_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(payload, f)
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, SESSION_FILE)
+
+
+def delete_session_file() -> None:
+    try:
+        os.remove(SESSION_FILE)
+    except FileNotFoundError:
+        pass
+
+
+def load_session_file() -> Session | None:
+    try:
+        with open(SESSION_FILE, encoding="utf-8") as f:
+            payload = json.load(f)
+        session = Session(user_id=str(payload["user_id"]),
+                          sessionid=str(payload["sessionid"]),
+                          created_at=float(payload["created_at"]))
+        session.check_alive()
+        return session
+    except (OSError, ValueError, KeyError, TypeError, ToolError):
+        delete_session_file()
+        return None
+
+
+def looks_like_dead_session(message: str) -> bool:
+    text = (message or "").lower()
+    return any(k in text for k in ("login_required", "session not accepted",
+                                    "session refused", "not-logged-in", "http 401"))
 
 
 def redact(text: str, *secrets: str) -> str:
@@ -823,6 +871,26 @@ def self_test() -> int:
     wiped.wipe()
     check("privacy: wipe clears the session", wiped.sessionid == "" and wiped.user_id == "")
 
+    import tempfile
+    _orig_sf = globals()["SESSION_FILE"]
+    try:
+        globals()["SESSION_FILE"] = os.path.join(tempfile.mkdtemp(), "sess.json")
+        s2 = Session.parse(dummy)
+        save_session_file(s2)
+        check("store: session file saved", os.path.exists(SESSION_FILE))
+        check("store: file is owner-only", (os.stat(SESSION_FILE).st_mode & 0o077) == 0)
+        loaded = load_session_file()
+        check("store: session reloads", loaded is not None and loaded.sessionid == dummy)
+        save_session_file(Session(user_id="123456789", sessionid=dummy,
+                                  created_at=time.time() - 3601))
+        check("store: expired session not loaded",
+              load_session_file() is None and not os.path.exists(SESSION_FILE))
+        save_session_file(s2)
+        delete_session_file()
+        check("store: logout deletes the session", not os.path.exists(SESSION_FILE))
+    finally:
+        globals()["SESSION_FILE"] = _orig_sf
+
     check("login: code spaces removed", normalize_code(" 1234 5678 ") == "12345678")
     check("login: code arabic digits fixed", normalize_code("١٢٣٤٥٦") == "123456")
     check("login: 2fa success by status ok", two_factor_succeeded({"status": "ok"}, "SID"))
@@ -875,10 +943,10 @@ def banner() -> None:
     print(paint(center_line("📷  INSTAGRAM LOCAL TOOLS", w), C.B, C.CYN))
     print(paint(center_line("Hide lists  •  Follow-back report", w), C.DIM))
     print(paint(rule, C.MAG, C.B))
-    print(paint("Everything happens on your device: login goes to Instagram directly,", C.DIM))
-    print(paint("and nothing (password or session) is saved or sent anywhere else.", C.DIM))
-    print(paint("The session lives in memory only and dies after 1 hour.", C.DIM))
-    print(paint(center_line("© 2026 xxmagdyxx1  ·  IG Tools v9", w), C.DIM))
+    print(paint("Everything happens on your device: login goes to Instagram directly.", C.DIM))
+    print(paint("The password is NEVER saved. Only the session is kept on this device,", C.DIM))
+    print(paint("for 1 hour or until you log out (menu option 4).", C.DIM))
+    print(paint(center_line("© 2026 xxmagdyxx1  ·  IG Tools v10", w), C.DIM))
     print()
 
 
@@ -900,19 +968,36 @@ def main(argv: list[str]) -> int:
     if argv == ["--self-test"]:
         return self_test()
     if argv:
-        print("Usage: python3 ig_combined_v9.py [--self-test]")
+        print("Usage: python3 ig_combined_v10.py [--self-test]")
         return 2
     if _USE_COLOR:
         os.system("clear")
     banner()
+    saved = load_session_file()
+    if saved is not None:
+        left = max(0, int((SESSION_TTL_S - saved.age_s()) // 60))
+        ok_line(f"Saved session found — about {left} minutes left. No login needed.")
     print(paint("What do you want to do?", C.B))
     menu_item("1", "Hide followers / following lists")
     menu_item("2", "Show the lists again (undo the hide)")
     menu_item("3", "Report: who does not follow me back (read only)")
+    menu_item("4", "Log out — delete the saved session")
     try:
-        action = ask_choice("Choose 1, 2 or 3: ", ("1", "2", "3"))
+        action = ask_choice("Choose 1, 2, 3 or 4: ", ("1", "2", "3", "4"))
         print()
-        session = get_session()
+        if action == "4":
+            had = saved is not None or os.path.exists(SESSION_FILE)
+            delete_session_file()
+            ok_line("Logged out — the saved session is deleted." if had
+                    else "No saved session was found.")
+            footer()
+            return 0
+        if saved is not None:
+            session = saved
+        else:
+            session = get_session()
+            save_session_file(session)
+            print(paint("Session saved on this device for 1 hour — or log out with option 4.", C.DIM))
     except ValidationError as e:
         err_line(f"Session error: {e}")
         return 2
@@ -929,6 +1014,9 @@ def main(argv: list[str]) -> int:
             set_lists_hidden(session, hidden)
         except ToolError as e:
             err_line(f"Not confirmed: {redact(str(e), session.sessionid, session.bearer)}")
+            if looks_like_dead_session(str(e)):
+                delete_session_file()
+                print(paint("The saved session was dead, so it was deleted — log in again next time.", C.YEL))
             session.wipe()
             return 1
         except KeyboardInterrupt:
@@ -955,6 +1043,9 @@ def main(argv: list[str]) -> int:
     except ToolError as e:
         err_line(f"Reading stopped: {redact(str(e), session.sessionid, session.bearer)}")
         print(paint("Any numbers collected so far are incomplete and will not be shown as a full report.", C.YEL))
+        if looks_like_dead_session(str(e)):
+            delete_session_file()
+            print(paint("The saved session was dead, so it was deleted — log in again next time.", C.YEL))
         session.wipe()
         return 1
     except KeyboardInterrupt:
@@ -965,7 +1056,7 @@ def main(argv: list[str]) -> int:
     print()
     print_report(report)
     print()
-    print(paint("This report is shown on screen only — nothing was saved to any file.", C.DIM))
+    print(paint("This report is shown on screen only — the report itself is never saved to a file.", C.DIM))
     footer()
     session.wipe()
     return 0

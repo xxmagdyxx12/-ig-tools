@@ -1,7 +1,8 @@
 #!/data/data/com.termux/files/usr/bin/bash
 # IG Tools — ONLINE launcher (c) 2026 xxmagdyxx1.
-# The tool runs in memory only: it is NOT downloaded to a file,
-# nothing is saved on your device, and nothing stays after it closes.
+# The tool itself runs in memory only: it is NOT downloaded to a file.
+# (Only its login session is kept on the device, for 1 hour or until
+# you pick Log out in the tool's menu.)
 set -u
 
 clear

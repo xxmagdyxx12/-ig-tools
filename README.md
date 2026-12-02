@@ -25,10 +25,14 @@ Every run after that opens the tool at once, always the newest version.
 
 ## Privacy — please read
 
-- Your password and session are **never saved**. Not in a file, not anywhere.
-- They are used in memory only, and only to talk to instagram.com itself.
-- The session **dies after 1 hour**. After that you must log in again.
-- The report is shown on screen only. The tool writes no files, keeps no logs.
+- Your **password is never saved**. Not in a file, not anywhere.
+- Only the **session** is kept, on your device only, in a private file that
+  only your user can read — so you do not have to log in again every run.
+- The session **dies after 1 hour**. Or pick **4) Log out** in the menu and
+  the saved session is deleted completely, right away.
+- Careful: anyone who gets that session file gets your account. Log out
+  when you are done, and never share the file.
+- The report is shown on screen only. The tool keeps no logs.
 - The tool itself is never saved on your device — it runs from memory.
 
 ## Note
