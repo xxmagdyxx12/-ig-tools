@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# ig_combined_v8.py — ONE local-only Instagram tool (Termux), merging:
+# ig_combined_v9.py — ONE local-only Instagram tool (Termux), merging:
 # Copyright (c) 2026 xxmagdyxx1. All rights reserved.
 #   A) Hide / show followers & following lists (ig_hide_lists_v4)
 #   B) Read-only report: who does not follow you back (ig_not_following_back_v1)
@@ -20,6 +20,10 @@
 # callsite "account_privacy" — from the public MIT implementation by
 # DudeGeorgesTG (verified live on the owner's account 2026-11-12).
 #
+# v9 (2026-12-02): the unconfirmed summary now also prints the setting
+#   result object itself — a live run showed status=ok with the expected
+#   field present, so the difference is inside that object (its value or
+#   an error name), and v8 still could not show it.
 # v8 (2026-12-02): an unconfirmed hide/show now quotes Instagram's own reply
 #   details (its error messages + data shape) instead of a bare failure —
 #   same transparency fix the login got in v6.
@@ -50,8 +54,8 @@
 #   output is not a terminal or NO_COLOR is set). Logic unchanged from v1.
 #
 # Usage:
-#   python3 ig_combined_v8.py             -> menus on screen
-#   python3 ig_combined_v8.py --self-test -> offline checks, no network
+#   python3 ig_combined_v9.py             -> menus on screen
+#   python3 ig_combined_v9.py --self-test -> offline checks, no network
 #   igtools                               -> after running ig_install.sh once
 from __future__ import annotations
 
@@ -481,9 +485,13 @@ def reply_error_summary(body) -> str:
     data = body.get("data")
     if isinstance(data, dict):
         parts.append("data keys: " + ", ".join(list(data.keys())[:5]))
+        for k, v in data.items():
+            if k == ROOT_FIELD or k.startswith(ROOT_FIELD + "("):
+                parts.append("result: " + json.dumps(v, ensure_ascii=False)[:300])
+                break
     elif data is None and "data" in body:
         parts.append("data is null")
-    return "; ".join(parts)[:300] if parts else "no error details in reply"
+    return "; ".join(parts)[:450] if parts else "no error details in reply"
 
 
 def set_lists_hidden(session: Session, hidden: bool) -> None:
@@ -732,6 +740,8 @@ def self_test() -> int:
     check("confirm: error summary handles junk", reply_error_summary("junk") != "")
     check("confirm: error summary notes data keys",
           "data keys" in reply_error_summary({"data": {"other_field": {}}}))
+    check("confirm: error summary shows the result object",
+          '"value": false' in reply_error_summary({"data": {ROOT_FIELD: {"value": False}}}))
     check("redact: session never survives redaction", dummy not in redact(f"leak {dummy} leak", dummy))
 
     check("login: enc_password format",
@@ -868,7 +878,7 @@ def banner() -> None:
     print(paint("Everything happens on your device: login goes to Instagram directly,", C.DIM))
     print(paint("and nothing (password or session) is saved or sent anywhere else.", C.DIM))
     print(paint("The session lives in memory only and dies after 1 hour.", C.DIM))
-    print(paint(center_line("© 2026 xxmagdyxx1  ·  IG Tools v8", w), C.DIM))
+    print(paint(center_line("© 2026 xxmagdyxx1  ·  IG Tools v9", w), C.DIM))
     print()
 
 
@@ -890,7 +900,7 @@ def main(argv: list[str]) -> int:
     if argv == ["--self-test"]:
         return self_test()
     if argv:
-        print("Usage: python3 ig_combined_v8.py [--self-test]")
+        print("Usage: python3 ig_combined_v9.py [--self-test]")
         return 2
     if _USE_COLOR:
         os.system("clear")
