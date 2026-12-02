@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# ig_combined_v5.py — ONE local-only Instagram tool (Termux), merging:
+# ig_combined_v6.py — ONE local-only Instagram tool (Termux), merging:
 # Copyright (c) 2026 xxmagdyxx1. All rights reserved.
 #   A) Hide / show followers & following lists (ig_hide_lists_v4)
 #   B) Read-only report: who does not follow you back (ig_not_following_back_v1)
@@ -20,6 +20,12 @@
 # callsite "account_privacy" — from the public MIT implementation by
 # DudeGeorgesTG (verified live on the owner's account 2026-11-12).
 #
+# v6 (2026-12-02): two-factor login fixes after a live rejection review —
+#   the code is normalized (spaces and Arabic-Indic digits removed),
+#   typed visibly (blind typing of 8-digit backup codes caused typos),
+#   the confirmation follows redirects like a browser, success is judged
+#   the way working tools judge it (session cookie + status ok), and a
+#   rejection now shows Instagram's own message instead of hiding it.
 # v5 (2026-12-02): new responsive banner (fits the real screen width,
 #   centered title, © xxmagdyxx1 line in the banner and at the end of
 #   every run) + a plain hint before the two-factor code prompt.
@@ -36,8 +42,8 @@
 #   output is not a terminal or NO_COLOR is set). Logic unchanged from v1.
 #
 # Usage:
-#   python3 ig_combined_v5.py             -> menus on screen
-#   python3 ig_combined_v5.py --self-test -> offline checks, no network
+#   python3 ig_combined_v6.py             -> menus on screen
+#   python3 ig_combined_v6.py --self-test -> offline checks, no network
 #   igtools                               -> after running ig_install.sh once
 from __future__ import annotations
 
@@ -193,6 +199,26 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 
 
 # -------------------------------------------------------------- web login ---
+def normalize_code(raw: str) -> str:
+    """Codes may be typed with spaces (backup codes are shown as 1234 5678)
+    or with Arabic-Indic digits — Instagram accepts neither, so both are
+    cleaned before the code is sent."""
+    return "".join((raw or "").translate(_AR_DIGITS).split())
+
+
+def two_factor_succeeded(data, sid: str | None) -> bool:
+    """Success = Instagram set a real session cookie, and its reply (when it
+    sent JSON at all) does not say fail. A successful confirmation may also
+    answer with a redirect to a page instead of JSON — the cookie is proof."""
+    if not sid:
+        return False
+    if not isinstance(data, dict) or not data:
+        return True
+    if data.get("status") == "fail":
+        return False
+    return bool(data.get("authenticated") or data.get("status") == "ok")
+
+
 class WebLogin:
     """instagram.com web login performed locally; cookies live in memory."""
 
@@ -201,8 +227,11 @@ class WebLogin:
         self.opener = urllib.request.build_opener(
             urllib.request.HTTPCookieProcessor(self.jar), _NoRedirect()
         )
+        self.opener_follow = urllib.request.build_opener(
+            urllib.request.HTTPCookieProcessor(self.jar)
+        )
 
-    def _request(self, url: str, data: dict | None = None) -> tuple[int, str]:
+    def _request(self, url: str, data: dict | None = None, follow: bool = False) -> tuple[int, str]:
         headers = {
             "User-Agent": UA_WEB,
             "X-IG-App-ID": APP_ID_WEB,
@@ -221,8 +250,9 @@ class WebLogin:
             url, data=body, headers=headers,
             method="POST" if data is not None else "GET",
         )
+        opener = self.opener_follow if follow else self.opener
         try:
-            with self.opener.open(req, timeout=TIMEOUT) as resp:
+            with opener.open(req, timeout=TIMEOUT) as resp:
                 return resp.status, resp.read().decode("utf-8", "replace")
         except urllib.error.HTTPError as e:
             return e.code, e.read().decode("utf-8", "replace")
@@ -266,22 +296,28 @@ class WebLogin:
             identifier = info.get("two_factor_identifier")
             if not identifier:
                 raise ToolError("Two-factor is required but the reply has no verification id.")
-            print(paint("Instagram needs a two-factor code — check your authenticator app or SMS.", C.YEL))
-            code = (code_prompt() or "").strip()
+            print(paint("Instagram needs a two-factor code — from SMS/WhatsApp, or a backup code from the app.", C.YEL))
+            code = normalize_code(code_prompt() or "")
             if not code:
                 raise ToolError("No verification code entered — stopped.")
             status2, text2 = self._request(
                 TWO_FACTOR_URL,
                 data={"username": username, "verificationCode": code, "identifier": identifier},
+                follow=True,
             )
             try:
                 data2 = json.loads(text2)
             except ValueError:
-                raise ToolError(f"Code confirmation reply not understood (HTTP {status2}).")
+                data2 = {}
             sid = self._cookie("sessionid")
-            if isinstance(data2, dict) and data2.get("authenticated") and sid:
+            if two_factor_succeeded(data2, sid):
                 return sid
-            raise ToolError("The code was not accepted or no session was made — stopped, no retry.")
+            detail = str(data2.get("message") or "") if isinstance(data2, dict) else ""
+            raise ToolError(
+                "Instagram did not accept the code"
+                + (f": {detail[:200]}" if detail else " and no session was made")
+                + " — stopped, no retry. (A rejected code is NOT used up — it stays valid.)"
+            )
         message = str(data.get("message") or "")
         if "checkpoint" in message or data.get("checkpoint_url"):
             raise ToolError(
@@ -559,7 +595,7 @@ def get_session() -> Session:
     print(paint("Connecting to Instagram...", C.DIM))
     raw_sid = WebLogin().login(
         username, password,
-        code_prompt=lambda: getpass.getpass(paint("Two-factor code (input is hidden): ", C.CYN)),
+        code_prompt=lambda: input(paint("Two-factor code: ", C.CYN)),
     )
     session = Session.parse(raw_sid)
     ok_line("Logged in.")
@@ -686,6 +722,13 @@ def self_test() -> int:
     wiped.wipe()
     check("privacy: wipe clears the session", wiped.sessionid == "" and wiped.user_id == "")
 
+    check("login: code spaces removed", normalize_code(" 1234 5678 ") == "12345678")
+    check("login: code arabic digits fixed", normalize_code("١٢٣٤٥٦") == "123456")
+    check("login: 2fa success by status ok", two_factor_succeeded({"status": "ok"}, "SID"))
+    check("login: 2fa success by redirect (no json)", two_factor_succeeded({}, "SID"))
+    check("login: 2fa fail without session", not two_factor_succeeded({"status": "ok"}, None))
+    check("login: 2fa fail on status fail", not two_factor_succeeded({"status": "fail", "authenticated": True}, "SID"))
+
     check("ui: emoji counts as width 2", display_width("📷") == 2)
     check("ui: centered line fits width", display_width(center_line("IG TOOLS", 40)) == 40)
     check("ui: term width in range", 40 <= term_width() <= 72)
@@ -728,7 +771,7 @@ def banner() -> None:
     print(paint("Everything happens on your device: login goes to Instagram directly,", C.DIM))
     print(paint("and nothing (password or session) is saved or sent anywhere else.", C.DIM))
     print(paint("The session lives in memory only and dies after 1 hour.", C.DIM))
-    print(paint(center_line("© 2026 xxmagdyxx1  ·  IG Tools v5", w), C.DIM))
+    print(paint(center_line("© 2026 xxmagdyxx1  ·  IG Tools v6", w), C.DIM))
     print()
 
 
@@ -750,7 +793,7 @@ def main(argv: list[str]) -> int:
     if argv == ["--self-test"]:
         return self_test()
     if argv:
-        print("Usage: python3 ig_combined_v5.py [--self-test]")
+        print("Usage: python3 ig_combined_v6.py [--self-test]")
         return 2
     if _USE_COLOR:
         os.system("clear")
