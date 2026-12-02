@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# ig_combined_v10.py — ONE local-only Instagram tool (Termux), merging:
+# ig_combined_v11.py — ONE local-only Instagram tool (Termux), merging:
 # Copyright (c) 2026 xxmagdyxx1. All rights reserved.
 #   A) Hide / show followers & following lists (ig_hide_lists_v4)
 #   B) Read-only report: who does not follow you back (ig_not_following_back_v1)
@@ -38,6 +38,10 @@
 #   the confirmation follows redirects like a browser, success is judged
 #   the way working tools judge it (session cookie + status ok), and a
 #   rejection now shows Instagram's own message instead of hiding it.
+# v11 (2026-12-02): on-screen security guidance after a password login —
+#   if the login needed no two-factor step, the tool warns the user on
+#   their own screen and shows how to turn it on. All help stays local:
+#   no account data ever leaves the device.
 # v10 (2026-12-02): session saving (owner's explicit order, replacing the
 #   v4 memory-only rule): after one login the session is kept on the device
 #   (private home folder, owner-only file) for 1 hour or until Log out
@@ -59,8 +63,8 @@
 #   output is not a terminal or NO_COLOR is set). Logic unchanged from v1.
 #
 # Usage:
-#   python3 ig_combined_v10.py             -> menus on screen
-#   python3 ig_combined_v10.py --self-test -> offline checks, no network
+#   python3 ig_combined_v11.py             -> menus on screen
+#   python3 ig_combined_v11.py --self-test -> offline checks, no network
 #   igtools                               -> after running ig_install.sh once
 from __future__ import annotations
 
@@ -271,6 +275,16 @@ def normalize_code(raw: str) -> str:
     return "".join((raw or "").translate(_AR_DIGITS).split())
 
 
+def security_note(two_factor_used: bool) -> str:
+    """Protective guidance shown to the user on their own screen — the help
+    happens locally; no account data ever leaves the device for it."""
+    if two_factor_used:
+        return "Security: two-factor is ON for this account — good, keep it on."
+    return ("Security warning: this account logged in WITHOUT two-factor. "
+            "Turn it on to protect it: Instagram app → Accounts Centre → "
+            "Password and security → Two-factor authentication.")
+
+
 def classify_code_input(raw: str) -> tuple[str, str]:
     """At the code prompt the user may type a code, b (back) or q (quit)."""
     token = (raw or "").strip().lower()
@@ -348,7 +362,8 @@ class WebLogin:
         ts = int(time.time()) if timestamp is None else timestamp
         return f"#PWD_INSTAGRAM_BROWSER:0:{ts}:{password}"
 
-    def login(self, username: str, password: str, code_prompt) -> str:
+    def login(self, username: str, password: str, code_prompt) -> tuple[str, bool]:
+        """Returns (sessionid, two_factor_used)."""
         self._request(LOGIN_PAGE_URL)
         if not self._cookie("csrftoken"):
             raise ToolError("Instagram did not give a session start token (csrftoken) — try again in a little while.")
@@ -368,7 +383,7 @@ class WebLogin:
             raise ToolError("Login reply not understood.")
         sid = self._cookie("sessionid")
         if data.get("authenticated") and sid:
-            return sid
+            return sid, False
         if data.get("two_factor_required"):
             info = data.get("two_factor_info") or {}
             identifier = info.get("two_factor_identifier")
@@ -397,7 +412,7 @@ class WebLogin:
                     data2 = {}
                 sid = self._cookie("sessionid")
                 if two_factor_succeeded(data2, sid):
-                    return sid
+                    return sid, True
                 detail = str(data2.get("message") or "") if isinstance(data2, dict) else ""
                 detail = detail[:200] if detail else "no session was made"
                 if attempts >= MAX_CODE_ATTEMPTS:
@@ -716,7 +731,7 @@ def _get_session_once() -> Session:
         raise ValidationError("Password is empty — exited.")
     print(paint("Connecting to Instagram...", C.DIM))
     try:
-        raw_sid = WebLogin().login(
+        raw_sid, used_2fa = WebLogin().login(
             username, password,
             code_prompt=lambda: input(paint("Two-factor code (or b = back, q = quit): ", C.CYN)),
         )
@@ -732,6 +747,7 @@ def _get_session_once() -> Session:
         raise
     session = Session.parse(raw_sid)
     ok_line("Logged in.")
+    print(paint(security_note(used_2fa), C.GRN if used_2fa else C.YEL))
     return session
 
 
@@ -903,6 +919,8 @@ def self_test() -> int:
     check("login: code input quit", classify_code_input("q") == ("quit", ""))
     check("login: code input empty", classify_code_input("   ") == ("empty", ""))
     check("login: code attempts capped at 3", MAX_CODE_ATTEMPTS == 3)
+    check("security: note praises 2fa on", "ON" in security_note(True))
+    check("security: note warns when no 2fa", "WITHOUT two-factor" in security_note(False))
 
     check("ui: emoji counts as width 2", display_width("📷") == 2)
     check("ui: centered line fits width", display_width(center_line("IG TOOLS", 40)) == 40)
@@ -946,7 +964,7 @@ def banner() -> None:
     print(paint("Everything happens on your device: login goes to Instagram directly.", C.DIM))
     print(paint("The password is NEVER saved. Only the session is kept on this device,", C.DIM))
     print(paint("for 1 hour or until you log out (menu option 4).", C.DIM))
-    print(paint(center_line("© 2026 xxmagdyxx1  ·  IG Tools v10", w), C.DIM))
+    print(paint(center_line("© 2026 xxmagdyxx1  ·  IG Tools v11", w), C.DIM))
     print()
 
 
@@ -968,7 +986,7 @@ def main(argv: list[str]) -> int:
     if argv == ["--self-test"]:
         return self_test()
     if argv:
-        print("Usage: python3 ig_combined_v10.py [--self-test]")
+        print("Usage: python3 ig_combined_v11.py [--self-test]")
         return 2
     if _USE_COLOR:
         os.system("clear")
